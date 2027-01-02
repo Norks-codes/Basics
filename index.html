@@ -168,6 +168,9 @@
       <div id="gwEmpty" class="status info show">Load your team in Tab 1 to get captain, transfer and chip advice.</div>
       <div id="gwContent" style="display:none">
         <div id="weeklyMove"></div>
+        <h3>Captain Ranker</h3>
+        <p class="sub">Every squad player scored on <b>6 objective factors</b> — no position bias, no gut feel. The table shows why each player ranks where they do so you never overlook anyone.</p>
+        <div id="capRankerTable"></div>
         <h3>Captain</h3>
         <div id="captainRec"></div>
         <details id="capDeepWrap" style="display:none"><summary>See the full captaincy case — opponent, underlying, role, ceiling vs floor</summary><div id="captainDeep"></div></details>
@@ -915,6 +918,129 @@ function rivalOwnership(elementId){
   return tot?{own,tot}:null;
 }
 
+// ---------- captain ranker — transparent, position-agnostic scoring ----------
+function teamVenueStats(teamId, home){
+  if(!FIXTURES) return {scored:0,conceded:0,games:0,cs:0};
+  const games = FIXTURES.filter(f=>f.finished && (home ? f.team_h===teamId : f.team_a===teamId));
+  const scored = games.reduce((s,f)=> s+(home?f.team_h_score:f.team_a_score),0);
+  const conceded = games.reduce((s,f)=> s+(home?f.team_a_score:f.team_h_score),0);
+  const cs = games.filter(f=>(home?f.team_a_score:f.team_h_score)===0).length;
+  return {scored, conceded, games:games.length, cs};
+}
+function oppVenueStats(oppId, oppIsAway){
+  if(!FIXTURES) return {conceded:0,games:0,cs:0,recent3:0};
+  const games = oppIsAway
+    ? FIXTURES.filter(f=>f.finished && f.team_a===oppId)
+    : FIXTURES.filter(f=>f.finished && f.team_h===oppId);
+  const conceded = games.reduce((s,f)=> s+(oppIsAway ? f.team_h_score : f.team_a_score),0);
+  const cs = games.filter(f=>(oppIsAway ? f.team_h_score : f.team_a_score)===0).length;
+  const sorted = [...games].sort((a,b)=>a.event-b.event);
+  const last3 = sorted.slice(-3);
+  const recent3 = last3.reduce((s,f)=> s+(oppIsAway ? f.team_h_score : f.team_a_score),0);
+  return {conceded, games:games.length, cs, recent3};
+}
+function capRankerScore(p){
+  const fix = (fixturesByTeam[p.team]||[]).find(f=>f.event===TARGET_GW);
+  if(!fix || availability(p)===0) return null;
+  const home = fix.home;
+  const fdr = fix.diff;
+  const oppId = fix.opp;
+  const form = parseFloat(p.form)||0;
+  const mins = parseFloat(p.minutes)||0;
+  const pts90 = mins > 90 ? (p.total_points / mins * 90) : 0;
+  const teamV = teamVenueStats(p.team, home);
+  const oppV = oppVenueStats(oppId, home);
+  const teamScoringRate = teamV.games ? teamV.scored/teamV.games : 1;
+  const teamCSRate = teamV.games ? teamV.cs/teamV.games : 0;
+  const oppConcedeRate = oppV.games ? oppV.conceded/oppV.games : 1;
+  const oppCSRate = oppV.games ? oppV.cs/oppV.games : 0.5;
+  const oppRecent3Rate = oppV.recent3 / 3;
+  const pen = isPenTaker(p);
+  const yc = p.yellow_cards||0;
+  const eo = leagueEO(p.id);
+  const rivalCap = eo ? eo.cap : 0;
+  const rivalOwn = eo ? eo.own : 0;
+  const rivalN = eo ? eo.n : 0;
+
+  // Scoring: each factor 0-10, weighted
+  // 1. FDR (20%): FDR1=10, FDR2=8, FDR3=5, FDR4=3, FDR5=1
+  const fdrScore = {1:10, 2:8, 3:5, 4:3, 5:1}[fdr]||5;
+  // 2. Form (20%): scale 0-10 where 8+ form = 10
+  const formScore = Math.min(10, form * 1.25);
+  // 3. Pts/90 (15%): scale where 7+ pts/90 = 10
+  const pts90Score = Math.min(10, pts90 * 1.43);
+  // 4. Team attack at venue (15%): goals/game, 2.5+ = 10
+  const teamAttScore = Math.min(10, teamScoringRate * 4);
+  // 5. Opponent defence weakness (20%): concede rate + recent trend
+  const oppWeakScore = Math.min(10, ((oppConcedeRate + oppRecent3Rate) / 2) * 4);
+  // 6. Extras (10%): pen taker +3, set piece +1, YC risk -2
+  let extraScore = 5;
+  if(pen) extraScore += 3;
+  if(isSetPiece(p) && !pen) extraScore += 1;
+  if(yc >= 4) extraScore -= 2;
+  extraScore = Math.max(0, Math.min(10, extraScore));
+
+  const total = fdrScore*0.20 + formScore*0.20 + pts90Score*0.15 + teamAttScore*0.15 + oppWeakScore*0.20 + extraScore*0.10;
+
+  return {
+    p, fix, home, fdr, form, pts90, pen, yc,
+    teamScoringRate, teamCSRate,
+    oppConcedeRate, oppCSRate, oppRecent3Rate,
+    fdrScore, formScore, pts90Score, teamAttScore, oppWeakScore, extraScore,
+    total,
+    rivalOwn, rivalCap, rivalN,
+    oppName: teamsById[oppId] ? teamsById[oppId].short_name : "?"
+  };
+}
+function renderCapRanker(){
+  const host = document.getElementById("capRankerTable");
+  if(!host) return;
+  const squad = DB.squad.map(id=>byId[id]).filter(Boolean);
+  if(!squad.length || !BOOT){ host.innerHTML='<p class="muted">Load your team first.</p>'; return; }
+  const rows = squad.map(p=>capRankerScore(p)).filter(Boolean);
+  rows.sort((a,b)=>b.total-a.total);
+  const posLabel={1:"GKP",2:"DEF",3:"MID",4:"FWD"};
+  const bar = (val, max=10) => {
+    const pct = Math.round(val/max*100);
+    const col = pct >= 70 ? "var(--good)" : pct >= 45 ? "var(--warn)" : "var(--bad)";
+    return `<div style="display:flex;align-items:center;gap:4px"><div style="width:40px;height:6px;background:var(--line);border-radius:3px;overflow:hidden"><div style="width:${pct}%;height:100%;background:${col};border-radius:3px"></div></div><span>${val.toFixed(1)}</span></div>`;
+  };
+  let html = `<div class="scroll"><table>
+    <tr>
+      <th>#</th><th>Player</th><th>Pos</th><th>Fixture</th>
+      <th title="Fixture difficulty rating">FDR</th>
+      <th title="Recent form rating">Form</th>
+      <th title="Points per 90 minutes">Pts/90</th>
+      <th title="Team scoring rate at this venue">Team Atk</th>
+      <th title="Opponent conceding rate (higher = weaker defence)">Opp Def</th>
+      <th title="Penalty taker, set piece, yellow card risk">Extras</th>
+      <th title="Weighted total score"><b>Score</b></th>
+      <th title="League rivals who own / captain">League</th>
+    </tr>`;
+  rows.forEach((r,i) => {
+    const badge = i===0 ? ' style="background:rgba(0,255,135,.12);font-weight:700"' : '';
+    const venue = r.home ? "H" : "A";
+    const leagueStr = r.rivalN ? `${r.rivalOwn}/${r.rivalN} own${r.rivalCap?`, ${r.rivalCap}C`:""}` : "—";
+    html += `<tr${badge}>
+      <td>${i+1}</td>
+      <td><b>${r.p.web_name}</b></td>
+      <td>${posLabel[r.p.element_type]}</td>
+      <td><span class="pill fdr${r.fdr}">${venue} ${r.oppName}</span></td>
+      <td>${bar(r.fdrScore)}</td>
+      <td>${bar(r.formScore)}</td>
+      <td>${bar(r.pts90Score)}</td>
+      <td>${bar(r.teamAttScore)}</td>
+      <td>${bar(r.oppWeakScore)}</td>
+      <td>${bar(r.extraScore)}</td>
+      <td><b>${r.total.toFixed(1)}</b></td>
+      <td class="muted">${leagueStr}</td>
+    </tr>`;
+  });
+  html += `</table></div>`;
+  html += `<div class="hint" style="margin-top:8px">Weights: FDR 20% · Form 20% · Pts/90 15% · Team Attack 15% · Opp Defence 20% · Extras 10% (pen taker +3, set piece +1, 4+ YC −2). Position-agnostic — defenders rank alongside midfielders and forwards.</div>`;
+  host.innerHTML = html;
+}
+
 // ---------- captaincy deep-dive (the conviction check) ----------
 function captainFactors(p){
   const t=p.element_type;
@@ -992,6 +1118,7 @@ function renderGameweek(){
   const squad=DB.squad.map(id=>byId[id]).filter(Boolean);
 
   // CAPTAIN — posture-aware (playbook EO framework)
+  renderCapRanker();
   const capRanked=[...squad].filter(p=>availability(p)>0 && projGW(p)>0).sort((a,b)=>projGW(b)-projGW(a));
   const posture=leaguePosture();
   const chosenCap=capRanked.length?chooseCaptain(capRanked, posture):null;
